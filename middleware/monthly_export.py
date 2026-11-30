@@ -10,6 +10,12 @@
 用法：
     python monthly_export.py --client demo-a --month 2026-11
     python monthly_export.py --client demo-a --month 2026-11 --out bills/demo-a-2026-11.md
+    python monthly_export.py --client demo-a --month 2026-11 --fees   # 附收费系统费用汇总
+
+与收费系统的关系：本脚本出「用量明细单」（给客户核对场次与用量）；
+金额扣费以 accounts/billing 的流水为准，老板跨客户总览见 dashboard.py。
+--fees 时按当前 rates.json 费率测算本月用量费并附当前余额，仅供参考，
+实际已扣金额以 accounts.py flows 为准。详见 BILLING.md。
 
 月份口径：按记录 start_time 的本地年月（记录里的时间带时区，按字面年月归属）。
 """
@@ -111,11 +117,40 @@ def render_markdown(client_id: str, month: str, records: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def render_fees_section(client_id: str, records: list[dict]) -> str:
+    """按当前费率测算本月用量费（参考值；实际扣费以 accounts 流水为准）。"""
+    from rates import fen_to_yuan_str, load_rates
+
+    rates = load_rates()
+    total_fen = 0
+    lines = ["## 费用汇总（收费系统口径 · 按当前费率测算）", ""]
+    for r in records:
+        fen = rates.session_charge_fen(
+            int(r["vidu_billed_seconds"]),
+            int(r["deepseek_input_tokens"]),
+            int(r["deepseek_output_tokens"]),
+        )
+        total_fen += fen
+        lines.append(f"- {r['session_id']}：{fen_to_yuan_str(fen)} 元")
+    lines.append(f"- **本月用量费测算合计：{fen_to_yuan_str(total_fen)} 元**")
+    try:
+        import accounts
+
+        bal = accounts.get_balance(client_id)
+        lines.append(f"- 当前账户余额：{fen_to_yuan_str(bal)} 元（实际已扣以 accounts 流水为准）")
+    except Exception:
+        pass
+    lines.append("")
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="按客户 + 月份导出 Markdown 月结对账单")
     parser.add_argument("--client", required=True, help="客户 ID，如 demo-a")
     parser.add_argument("--month", required=True, help="月份 YYYY-MM，如 2026-11")
     parser.add_argument("--out", default=None, help="输出文件路径（不填则只打印到终端）")
+    parser.add_argument("--fees", action="store_true",
+                        help="附收费系统费用汇总（按当前费率测算，参考值）")
     args = parser.parse_args(argv)
 
     if len(args.month) != 7 or args.month[4] != "-":
@@ -123,6 +158,8 @@ def main(argv: list[str] | None = None) -> int:
 
     records = filter_month(read_records(args.client), args.month)
     md = render_markdown(args.client, args.month, records)
+    if args.fees:
+        md += "\n" + render_fees_section(args.client, records)
     print(md)
     if args.out:
         out_path = Path(args.out)
