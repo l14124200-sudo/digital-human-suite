@@ -1,0 +1,3 @@
+把本文件复制为同目录下的 key.txt，删掉本行说明，只留一行客户 A 自己的 DeepSeek API Key。
+红线：key.txt 只存本机，禁止进入任何仓库（仓库根目录 .gitignore 已忽略 **/key.txt）。
+占位示例（不是真 Key）：sk-<在这里填客户A自己的DeepSeek密钥>
