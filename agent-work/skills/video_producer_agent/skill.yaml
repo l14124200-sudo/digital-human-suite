@@ -1,0 +1,5 @@
+name: "video_producer_agent"
+title: "短视频制作智能体"
+description: "End-to-end short video production for the user: hotspot topic picking, script writing, narration, editing and burned-in subtitles, delivered as a finished vertical mp4 from one command."
+category: "Work and knowledge"
+include_in_prompt: true
