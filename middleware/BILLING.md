@@ -185,3 +185,15 @@ if result["stop_broadcast"]:
 
 报警推送渠道（企业微信机器人/邮件/短信）届时再选，巡检脚本只负责
 「读数据 → 判定 → 调推送」，不与收费逻辑耦合。
+
+---
+
+## 包月口径（2026-12-01 起）
+
+收费已切包月订阅（定价见 digital-human-suite/ops/PRICING.md 包月版）：
+
+- 套餐定义在 `rates.json` 的 `subscription_plans`（月费 + 含时长秒数）；客户订哪个套餐记在 `plans.json`（`plans.set_client_plan` 维护）。
+- 月费：`accounts.charge_service_fee` 自动按客户套餐收（显式 `--plan` 优先，其次 plans.json 分配，都没有走全局月服务费 999 元兜底）；ref 仍为 `service:<month>`，同月防重不变。
+- 场次：`billing.charge_session` 在调用方未指定 overage 时，按台账当月已记时长（排除本场）自动切分超额秒数，超额按 0.01 元/秒；套餐内秒数与 Token 客户价均为 0（全包），成本侧仍按自建口径记账。
+- finalize 顺序无要求：超额计算按 session_id 排除本场台账记录，先记账后扣费、先扣费后记账结果一致。
+- 测试：`test_subscription.py`（包月专项 14 项）；原自测/回归已改钉测试费率，与生产定价解耦，改价不再影响逻辑测试。

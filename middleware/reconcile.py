@@ -44,6 +44,26 @@ def _pick(row: dict, keys: tuple[str, ...]):
     return None
 
 
+def _parse_official_seconds(value, lineno: int) -> int:
+    """官方账单秒数严格解析：必须是非负整数。
+
+    带小数（如 3590.9）拒绝并报错定位到行——静默截断会让对账口径失真；
+    负数同样拒绝。对账是抓计费错误的最后防线，口径本身必须严谨。
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"官方账单第 {lineno} 行 billed_seconds 非法: {value!r}")
+    try:
+        as_float = float(value)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"官方账单第 {lineno} 行 billed_seconds 不是数字: {value!r}") from e
+    if as_float < 0:
+        raise ValueError(f"官方账单第 {lineno} 行 billed_seconds 为负数: {value!r}")
+    if as_float != int(as_float):
+        raise ValueError(
+            f"官方账单第 {lineno} 行 billed_seconds 不是整数: {value!r}（拒绝静默截断，请核对官方账单口径）")
+    return int(as_float)
+
+
 def load_official(path: Path) -> dict[str, int]:
     """读官方账单，返回 {session_id: billed_seconds}。同 session 多行时累加。"""
     out: dict[str, int] = {}
@@ -61,7 +81,7 @@ def load_official(path: Path) -> dict[str, int]:
         secs = _pick(row, _SEC_KEYS)
         if sid is None or secs is None:
             raise ValueError(f"官方账单第 {i} 行缺 session_id / billed_seconds: {row!r}")
-        out[str(sid)] = out.get(str(sid), 0) + int(float(secs))
+        out[str(sid)] = out.get(str(sid), 0) + _parse_official_seconds(secs, i)
     return out
 
 

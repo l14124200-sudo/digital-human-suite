@@ -38,7 +38,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import warnings
 from datetime import datetime
 from pathlib import Path
 
@@ -135,19 +137,29 @@ def build_record(
 
 
 def append_record(record: dict, path: Path | None = None) -> Path:
-    """把一条记录以 JSONL 形式只追加到台账文件末尾，返回文件路径。"""
+    """把一条记录以 JSONL 形式只追加到台账文件末尾（写后 fsync），返回文件路径。"""
     target = path or ledger_path(record["client_id"])
     target.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(record, ensure_ascii=False)
     with target.open("a", encoding="utf-8") as f:
         f.write(line + "\n")
         f.flush()
+        os.fsync(f.fileno())
     return target
 
 
 def record_session(**kwargs) -> dict:
-    """桥接侧便捷入口：组装 + 追加，返回写入的记录。"""
+    """桥接侧便捷入口：组装 + 防重 + 追加，返回写入的记录。
+
+    防重：同一客户台账里已存在相同 session_id 时拒绝重复记账——桥的 finalize
+    事件重发（at-least-once）不得让用量/成本口径翻倍，月结与对账都以台账为准。
+    """
     record = build_record(**kwargs)
+    for existing in read_records(record["client_id"]):
+        if existing.get("session_id") == record["session_id"]:
+            raise ValueError(
+                f"台账已存在 session_id={record['session_id']} 的记录"
+                f"（客户 {record['client_id']}），拒绝重复记账")
     append_record(record)
     return record
 
@@ -164,9 +176,12 @@ def read_records(client_id: str, path: Path | None = None) -> list[dict]:
             if not line:
                 continue
             try:
-                records.append(json.loads(line))
+                row = json.loads(line)
             except json.JSONDecodeError as e:
-                raise ValueError(f"{target} 第 {lineno} 行不是合法 JSON: {e}") from e
+                warnings.warn(f"{target} 第 {lineno} 行不是合法 JSON，已跳过: {e}")
+                continue
+            if isinstance(row, dict):
+                records.append(row)
     return records
 
 
@@ -190,7 +205,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.cmd == "add":
         credits = int(args.credits) if float(args.credits).is_integer() else args.credits
-        record = build_record(
+        record = record_session(
             client_id=args.client,
             session_id=args.session_id,
             start_time=args.start,
@@ -203,7 +218,7 @@ def main(argv: list[str] | None = None) -> int:
             qa_count=args.qa,
             planned_seconds=args.planned_seconds,
         )
-        target = append_record(record)
+        target = ledger_path(args.client)
         print(f"已追加到 {target}")
         print(json.dumps(record, ensure_ascii=False, indent=2))
         if record["flags"]:

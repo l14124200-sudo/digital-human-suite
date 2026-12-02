@@ -43,7 +43,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import uuid
+import warnings
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -94,10 +96,12 @@ def _append_event(
     with target.open("a", encoding="utf-8") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
         f.flush()
+        os.fsync(f.fileno())
     return row
 
 
 def read_events(client_id: str) -> list[dict]:
+    accounts._validate_client_id(client_id)
     target = payments_path(client_id)
     if not target.exists():
         return []
@@ -108,9 +112,12 @@ def read_events(client_id: str) -> list[dict]:
             if not line:
                 continue
             try:
-                out.append(json.loads(line))
+                row = json.loads(line)
             except json.JSONDecodeError as e:
-                raise ValueError(f"{target} 第 {lineno} 行不是合法 JSON: {e}") from e
+                warnings.warn(f"{target} 第 {lineno} 行不是合法 JSON，已跳过: {e}")
+                continue
+            if isinstance(row, dict):
+                out.append(row)
     return out
 
 
@@ -120,10 +127,15 @@ def get_payment(client_id: str, payment_id: str) -> dict | None:
     if not events:
         return None
     first = events[0]
+    last_event = events[-1]["event"]
+    if last_event not in EVENT_STATUS:
+        raise ValueError(
+            f"订单 {payment_id} 出现未知事件类型: {last_event!r}"
+            f"（payments.jsonl 可能被人工补记或版本不一致，请先核对该客户的订单事件文件）")
     return {
         "payment_id": payment_id,
         "client_id": client_id,
-        "status": EVENT_STATUS[events[-1]["event"]],
+        "status": EVENT_STATUS[last_event],
         "channel": first["channel"],
         "amount_fen": int(first["amount_fen"]),
         "order_no": first["order_no"],
@@ -159,50 +171,73 @@ def create_order(
     note: str = "",
     ts: str | None = None,
 ) -> dict:
-    """创建充值订单（状态 pending）。amount_fen 为整数分。"""
+    """创建充值订单（状态 pending）。amount_fen 为整数分。
+
+    唯一性：同一客户下 (channel, order_no) 不得被两张未退款订单占用——
+    同一笔真实付款（同一微信交易号/银行流水号）重复建单会造成一笔钱入账两次，
+    建单时直接拒绝；原订单已退款后才可再用同一 order_no 建单。
+    """
     if channel not in CHANNELS:
         raise ValueError(f"未知渠道: {channel!r}（可选: {sorted(CHANNELS)}）")
     if amount_fen <= 0:
         raise ValueError("订单金额必须为正")
+    accounts._validate_client_id(client_id)
     payment_id = "PAY" + uuid.uuid4().hex[:12].upper()
     stamp = ts or accounts.now_iso()
     if not order_no:
         order_no = "ORD" + datetime.fromisoformat(stamp).strftime("%Y%m%d%H%M%S") \
             + uuid.uuid4().hex[:4].upper()
-    _append_event(
-        client_id=client_id, payment_id=payment_id, event="created",
-        channel=channel, amount_fen=amount_fen, order_no=order_no,
-        note=note, ts=stamp,
-    )
+    with accounts.client_lock(client_id):
+        for existing in list_payments(client_id):
+            if existing["channel"] == channel and existing["order_no"] == order_no \
+                    and existing["status"] != "refunded":
+                raise ValueError(
+                    f"外部订单号重复：客户 {client_id} 已有订单 {existing['payment_id']}"
+                    f"（channel={channel}, order_no={order_no}, 状态 {existing['status']}），"
+                    f"拒绝重复建单")
+        _append_event(
+            client_id=client_id, payment_id=payment_id, event="created",
+            channel=channel, amount_fen=amount_fen, order_no=order_no,
+            note=note, ts=stamp,
+        )
     return get_payment(client_id, payment_id)  # type: ignore[return-value]
 
 
 def mark_paid(client_id: str, payment_id: str, *, note: str = "", ts: str | None = None) -> dict:
     """确认已收到款（pending → paid）。manual 模式下由人工核对到账后调用；
     接网关后由 notify 回调在验签通过后调用。"""
-    p = _require(client_id, payment_id, "pending")
-    _append_event(
-        client_id=client_id, payment_id=payment_id, event="paid",
-        channel=p["channel"], amount_fen=p["amount_fen"],
-        order_no=p["order_no"], note=note, ts=ts,
-    )
+    with accounts.client_lock(client_id):
+        p = _require(client_id, payment_id, "pending")
+        _append_event(
+            client_id=client_id, payment_id=payment_id, event="paid",
+            channel=p["channel"], amount_fen=p["amount_fen"],
+            order_no=p["order_no"], note=note, ts=ts,
+        )
     return get_payment(client_id, payment_id)  # type: ignore[return-value]
 
 
 def credit_order(client_id: str, payment_id: str, *, note: str = "", ts: str | None = None) -> dict:
-    """把已支付订单入账到 accounts 余额（paid → credited）。重复入账会被状态机拒绝，防双记。"""
-    p = _require(client_id, payment_id, "paid")
-    flow = accounts.topup(
-        client_id, p["amount_fen"],
-        ref=payment_id,
-        note=note or f"订单入账 channel={p['channel']} order_no={p['order_no']}",
-        ts=ts,
-    )
-    _append_event(
-        client_id=client_id, payment_id=payment_id, event="credited",
-        channel=p["channel"], amount_fen=p["amount_fen"],
-        order_no=p["order_no"], note=f"account_flow={flow['flow_id']}", ts=ts,
-    )
+    """把已支付订单入账到 accounts 余额（paid → credited）。
+
+    防双记有两层：状态机拒绝顺序重复调用；入账走 accounts.topup 的
+    idempotency_key=payment_id——若上次入账在「钱已落账、credited 事件未写」
+    时崩溃，订单仍是 paid，重跑本函数时 topup 会命中既有流水不再重复加钱，
+    只补写 credited 事件自愈。全程在客户锁内串行。
+    """
+    with accounts.client_lock(client_id):
+        p = _require(client_id, payment_id, "paid")
+        flow = accounts.topup(
+            client_id, p["amount_fen"],
+            ref=payment_id,
+            note=note or f"订单入账 channel={p['channel']} order_no={p['order_no']}",
+            ts=ts,
+            idempotency_key=payment_id,
+        )
+        _append_event(
+            client_id=client_id, payment_id=payment_id, event="credited",
+            channel=p["channel"], amount_fen=p["amount_fen"],
+            order_no=p["order_no"], note=f"account_flow={flow['flow_id']}", ts=ts,
+        )
     out = get_payment(client_id, payment_id)
     out["account_flow_id"] = flow["flow_id"]  # type: ignore[index]
     out["balance_after_fen"] = flow["balance_after_fen"]  # type: ignore[index]
@@ -210,20 +245,27 @@ def credit_order(client_id: str, payment_id: str, *, note: str = "", ts: str | N
 
 
 def refund_order(client_id: str, payment_id: str, *, note: str = "", ts: str | None = None) -> dict:
-    """退款（paid/credited → refunded）。已入账的订单同步从 accounts 扣回一笔 refund 流水。"""
-    p = get_payment(client_id, payment_id)
-    if p is None:
-        raise ValueError(f"订单不存在: {payment_id}（客户 {client_id}）")
-    if p["status"] not in ("paid", "credited"):
-        raise ValueError(f"订单 {payment_id} 状态为 {p['status']}，不可退款")
-    if p["status"] == "credited":
-        accounts.refund(client_id, p["amount_fen"], ref=payment_id,
-                        note=note or "订单退款扣回", ts=ts)
-    _append_event(
-        client_id=client_id, payment_id=payment_id, event="refunded",
-        channel=p["channel"], amount_fen=p["amount_fen"],
-        order_no=p["order_no"], note=note, ts=ts,
-    )
+    """退款（paid/credited → refunded）。已入账的订单同步从 accounts 扣回一笔 refund 流水。
+
+    扣回走 accounts.refund 的 idempotency_key=payment_id：上次退款在
+    「钱已扣回、refunded 事件未写」时崩溃，重跑不会二次扣回，只补写事件；
+    且 refund 本身校验余额，退款额超过当前余额会被拒绝，绝不退成负数。
+    """
+    with accounts.client_lock(client_id):
+        p = get_payment(client_id, payment_id)
+        if p is None:
+            raise ValueError(f"订单不存在: {payment_id}（客户 {client_id}）")
+        if p["status"] not in ("paid", "credited"):
+            raise ValueError(f"订单 {payment_id} 状态为 {p['status']}，不可退款")
+        if p["status"] == "credited":
+            accounts.refund(client_id, p["amount_fen"], ref=payment_id,
+                            note=note or "订单退款扣回", ts=ts,
+                            idempotency_key=payment_id)
+        _append_event(
+            client_id=client_id, payment_id=payment_id, event="refunded",
+            channel=p["channel"], amount_fen=p["amount_fen"],
+            order_no=p["order_no"], note=note, ts=ts,
+        )
     return get_payment(client_id, payment_id)  # type: ignore[return-value]
 
 
@@ -234,7 +276,8 @@ def refund_order(client_id: str, payment_id: str, *, note: str = "", ts: str | N
 #   1) 商户密钥/API 证书只放服务器本机环境变量或密钥文件，禁止写进代码与仓库；
 #   2) 回调先验签，验签不过直接拒绝，绝不入账；
 #   3) 验签通过且金额与订单一致后，依次调 mark_paid + credit_order 完成自动入账；
-#   4) 回调必须幂等：同一交易号重复通知时，靠状态机（paid/credited 后拒绝重复流转）防双记。
+#   4) 回调必须幂等：同一交易号重复通知时，靠状态机（paid/credited 后拒绝重复流转）
+#      + 建单时 (channel, order_no) 唯一性校验 + topup 的 payment_id 幂等键三层防双记。
 # =====================================================================
 
 def wechat_notify_handler(headers: dict, body: bytes) -> dict:

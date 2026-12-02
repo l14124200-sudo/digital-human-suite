@@ -26,7 +26,25 @@ SRC = Path(__file__).resolve().parent
 MODULES = [
     "ledger.py", "monthly_export.py", "rates.py", "rates.json",
     "accounts.py", "billing.py", "payments.py", "reconcile.py", "dashboard.py",
+    "plans.py",
 ]
+
+# 逻辑自测钉住的测试费率（按秒计费口径）：与生产定价解耦，
+# 生产 rates.json 改价（2026-12-01 已切包月）不影响本自测的金额断言。
+TEST_RATES = {
+    "version": "test-pinned",
+    "currency": "CNY",
+    "render_charge_per_second": "0.04",
+    "render_cost_per_second": "0.021875",
+    "render_overage_charge_per_second": "0.05",
+    "token_input_charge_per_million": "4",
+    "token_output_charge_per_million": "16",
+    "token_input_cost_per_million": "2",
+    "token_output_cost_per_million": "8",
+    "monthly_service_fee_yuan": "999",
+    "setup_fees_yuan": {"basic": "3999", "standard": "6999", "flagship": "12999"},
+    "low_balance_alert_yuan": "200",
+}
 
 PASS: list[str] = []
 FAIL: list[str] = []
@@ -60,6 +78,8 @@ def main() -> int:
     print(f"沙箱目录：{sandbox}")
     for name in MODULES:
         shutil.copy2(SRC / name, sandbox / name)
+    (sandbox / "rates.json").write_text(
+        json.dumps(TEST_RATES, ensure_ascii=False, indent=2), encoding="utf-8")
     for cid in ("demo-a", "demo-b"):
         (sandbox / "clients" / cid).mkdir(parents=True)
         (sandbox / "clients" / cid / "config.json").write_text("{}", encoding="utf-8")

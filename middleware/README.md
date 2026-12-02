@@ -115,6 +115,25 @@ python monthly_export.py --client demo-a --month 2026-11 --out bills/demo-a-2026
    （`stream_options.include_usage`），且 `usage["calls"]`（调用次数）不在台账固定字段内，
    台账只取 prompt/completion 两项；fallback 模型切换时的用量同样计入同一 usage 字典，不区分模型。
 
+## 客户收费系统（在台账之上的升级）
+
+台账只记用量；收费系统把「钱」补齐：费率集中管理、客户预存账户、收款订单、
+场次实时扣费与停播信号、与 Vidu 官方账单对账、老板看板。模块清单：
+
+```
+rates.json / rates.py   唯一费率来源（改价只改 rates.json）
+accounts.py             客户账户流水 clients/<id>/account.jsonl（整数分记账）
+payments.py             收款订单（建单→已付→入账→退款；网关回调已预留接口）
+billing.py              计费引擎（扣费/余额不足停播信号/低余额报警 alerts.jsonl）
+reconcile.py            官方账单 vs 台账逐场对账
+dashboard.py            老板看板（余额/本月用量/本月应收/累计毛利）
+selftest_billing.py     收费系统全流程自测（沙箱造数）
+```
+
+用法、部署当天接桥下播事件的方法、收款通道（manual 过渡 → 商户号自动回调）
+与巡检报警方案，统一见 [BILLING.md](BILLING.md)；自测结果见
+[SELFTEST-BILLING.md](SELFTEST-BILLING.md)。
+
 ## 自测
 
 模拟数据自测（A/B 各 2 场、汇总核对、隔离验证、启动脚本 dry-run）已跑通，
